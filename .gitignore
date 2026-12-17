@@ -1,0 +1,23 @@
+# Compiled native binaries (build locally via scripts/build_windows.bat or scripts/build_linux.sh)
+*.dll
+*.so
+*.exp
+*.lib
+*.obj
+*.o
+*.cubin
+*.ptx
+build/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
