@@ -2,13 +2,14 @@
  * Native Pascal (sm_60 / Tesla P100) CUDA kernels for ComfyUI.
  *
  * Kernels:
- *   1. p100_flash_attn_fp16   - Native __hfma2 fused FlashAttention (D=64 BR=64/128, D=128)
- *                               Zero-copy strided 4D inputs AND zero-copy strided 4D output!
- *   2. p100_add_bias_fp16     - Vectorized 128-bit __hadd2 row-bias addition (1.84x vs torch add_)
- *   3. p100_fused_geglu_fp16  - Fused Bias + Split + exact GELU + Mul in 1 HBM2 pass (5.5x)
- *   4. p100_layernorm_fp16    - Vectorized 128-bit FP16 LayerNorm with FP32 stats (1.7-2.4x)
- *   5. p100_groupnorm_silu_fp16 - Fused GroupNorm (+ optional SiLU) with float4/float2/half2
- *                                 vectorization for all NCHW shapes (2.5-2.8x)
+ *   1. p100_flash_attn_fp16            - Native __hfma2 fused FlashAttention (D=64 BR=64/128, D=128)
+ *   2. p100_add_bias_fp16              - Vectorized 128-bit __hadd2 row-bias addition
+ *   3. p100_fused_geglu_fp16           - Fused Bias + Split + exact GELU + Mul in 1 HBM2 pass
+ *   4. p100_layernorm_fp16             - Vectorized 128-bit FP16 LayerNorm (FP32 stats)
+ *   5. p100_groupnorm_silu_fp16        - Fused GroupNorm (+ optional SiLU) for NCHW
+ *   6. p100_dequant_int8_convrot_fht256 - Single-pass Radix-4 Fast Regular Hadamard INT8 dequant (12-22x)
+ *   7. p100_rmsnorm_fp16               - Vectorized 128-bit FP16 RMSNorm (q/k D=128 & hidden, 9-16x)
+ *   8. p100_fused_situ                 - Fused MOSS-Image soft-capped SiTU activation (FP16/FP32, 7-9x)
  */
 
 #include <cuda_runtime.h>
@@ -21,7 +22,6 @@
 #else
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #endif
-
 __device__ __forceinline__ half2 hfma2_s(half2 a, half2 b, half2 c) {
 #if __CUDA_ARCH__ >= 530
     return __hfma2(a, b, c);
@@ -1032,5 +1032,314 @@ EXPORT int p100_groupnorm_silu_fp16(
         reinterpret_cast<const half*>(X), reinterpret_cast<const half*>(W),
         reinterpret_cast<const half*>(B), reinterpret_cast<half*>(O),
         N, C, HW, G, eps, do_silu);
+    return (int)cudaGetLastError();
+}
+
+// ============================================================================
+// 6. Radix-4 Fast Regular Hadamard INT8-ConvRot Dequantizer (group_size = 256)
+//    Deadlock-free for arbitrary N: all threads execute barriers; loads/stores
+//    are predicated on g_idx < total_groups.
+// ============================================================================
+__device__ __forceinline__ void h4_butterfly(float& a, float& b, float& c, float& d) {
+    float s = a + b + c + d;
+    float y0 = s - 2.0f * d;
+    float y1 = s - 2.0f * c;
+    float y2 = s - 2.0f * b;
+    float y3 = s - 2.0f * a;
+    a = y0; b = y1; c = y2; d = y3;
+}
+
+template <bool OUT_FP16>
+__global__ void dequant_int8_convrot_fht256_kernel(
+    const int8_t* __restrict__ Q,
+    const float* __restrict__ scale,
+    void* __restrict__ Out,
+    int N, int K, int per_channel_scale)
+{
+    constexpr int GROUPS_PER_BLOCK = 4;
+    const int groups_per_row = K >> 8;
+    const int total_groups = N * groups_per_row;
+
+    const int local_g = threadIdx.x >> 6; // 0..3
+    const int lane    = threadIdx.x & 63; // 0..63
+    const int g_idx   = blockIdx.x * GROUPS_PER_BLOCK + local_g;
+    const bool active = (g_idx < total_groups);
+
+    __shared__ float smem[GROUPS_PER_BLOCK][256];
+    float* s = smem[local_g];
+
+    const int64_t base_elem = (int64_t)g_idx * 256;
+    if (active) {
+        const int row = g_idx / groups_per_row;
+        const float sc = (per_channel_scale ? __ldg(scale + row) : __ldg(scale)) * 0.0625f;
+        const int32_t packed = *reinterpret_cast<const int32_t*>(Q + base_elem + lane * 4);
+        float a = (float)(int8_t)(packed & 0xFF) * sc;
+        float b = (float)(int8_t)((packed >> 8) & 0xFF) * sc;
+        float c = (float)(int8_t)((packed >> 16) & 0xFF) * sc;
+        float d = (float)(int8_t)((packed >> 24) & 0xFF) * sc;
+        h4_butterfly(a, b, c, d);
+        s[lane * 4 + 0] = a;
+        s[lane * 4 + 1] = b;
+        s[lane * 4 + 2] = c;
+        s[lane * 4 + 3] = d;
+    } else {
+        s[lane * 4 + 0] = 0.0f;
+        s[lane * 4 + 1] = 0.0f;
+        s[lane * 4 + 2] = 0.0f;
+        s[lane * 4 + 3] = 0.0f;
+    }
+    __syncthreads();
+
+    {
+        int blk = lane >> 2, off = lane & 3, idx = blk * 16 + off;
+        float v0 = s[idx], v1 = s[idx + 4], v2 = s[idx + 8], v3 = s[idx + 12];
+        h4_butterfly(v0, v1, v2, v3);
+        s[idx] = v0; s[idx + 4] = v1; s[idx + 8] = v2; s[idx + 12] = v3;
+    }
+    __syncthreads();
+
+    {
+        int blk = lane >> 4, off = lane & 15, idx = blk * 64 + off;
+        float v0 = s[idx], v1 = s[idx + 16], v2 = s[idx + 32], v3 = s[idx + 48];
+        h4_butterfly(v0, v1, v2, v3);
+        s[idx] = v0; s[idx + 16] = v1; s[idx + 32] = v2; s[idx + 48] = v3;
+    }
+    __syncthreads();
+
+    {
+        float v0 = s[lane], v1 = s[lane + 64], v2 = s[lane + 128], v3 = s[lane + 192];
+        h4_butterfly(v0, v1, v2, v3);
+        s[lane] = v0; s[lane + 64] = v1; s[lane + 128] = v2; s[lane + 192] = v3;
+    }
+    __syncthreads();
+
+    if (active) {
+        int off4 = lane * 4;
+        if constexpr (OUT_FP16) {
+            half* out16 = reinterpret_cast<half*>(Out) + base_elem + off4;
+            float2 pack;
+            half2* h2 = reinterpret_cast<half2*>(&pack);
+            h2[0] = __floats2half2_rn(s[off4 + 0], s[off4 + 1]);
+            h2[1] = __floats2half2_rn(s[off4 + 2], s[off4 + 3]);
+            *reinterpret_cast<float2*>(out16) = pack;
+        } else {
+            float* out32 = reinterpret_cast<float*>(Out) + base_elem + off4;
+            *reinterpret_cast<float4*>(out32) = make_float4(s[off4 + 0], s[off4 + 1], s[off4 + 2], s[off4 + 3]);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Vectorized 128-bit FP16 RMSNorm (warp-per-row for D<=512, block-per-row for N>512)
+// ============================================================================
+__global__ void rmsnorm_fp16_small_kernel(
+    const half* __restrict__ X, const half* __restrict__ W, half* __restrict__ O,
+    int M, int N, float eps)
+{
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp_id >= M) return;
+    const int lane = threadIdx.x & 31;
+    const int n8 = N >> 3;
+
+    const float4* X4 = reinterpret_cast<const float4*>(X + (int64_t)warp_id * N);
+    const float4* W4 = reinterpret_cast<const float4*>(W);
+    float4*       O4 = reinterpret_cast<float4*>(O + (int64_t)warp_id * N);
+
+    float sum2 = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        float4 v = X4[i];
+        const half2* h = reinterpret_cast<const half2*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(h[j]);
+            sum2 += f.x * f.x + f.y * f.y;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum2 += __shfl_xor_sync(0xffffffffu, sum2, off);
+    float inv_rms = rsqrtf(sum2 / (float)N + eps);
+
+    for (int i = lane; i < n8; i += 32) {
+        float4 xv = X4[i];
+        const half2* xh = reinterpret_cast<const half2*>(&xv);
+        float4 wv = W4 ? __ldg(W4 + i) : make_float4(0, 0, 0, 0);
+        const half2* wh = reinterpret_cast<const half2*>(&wv);
+        float4 ov; half2* oh = reinterpret_cast<half2*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __half22float2(xh[j]);
+            float y0 = xf.x * inv_rms, y1 = xf.y * inv_rms;
+            if (W4) { float2 wf = __half22float2(wh[j]); y0 *= wf.x; y1 *= wf.y; }
+            oh[j] = __floats2half2_rn(y0, y1);
+        }
+        O4[i] = ov;
+    }
+}
+
+__global__ void rmsnorm_fp16_large_kernel(
+    const half* __restrict__ X, const half* __restrict__ W, half* __restrict__ O,
+    int M, int N, float eps)
+{
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int n8 = N >> 3;
+
+    const float4* X4 = reinterpret_cast<const float4*>(X + (int64_t)row * N);
+    const float4* W4 = reinterpret_cast<const float4*>(W);
+    float4*       O4 = reinterpret_cast<float4*>(O + (int64_t)row * N);
+
+    float sum2 = 0.0f;
+    for (int i = tid; i < n8; i += blockDim.x) {
+        float4 v = X4[i];
+        const half2* h = reinterpret_cast<const half2*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(h[j]);
+            sum2 += f.x * f.x + f.y * f.y;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum2 += __shfl_xor_sync(0xffffffffu, sum2, off);
+    __shared__ float s_sum2[8];
+    int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) s_sum2[warp] = sum2;
+    __syncthreads();
+    if (tid == 0) {
+        float ts2 = 0.f;
+        int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) ts2 += s_sum2[w];
+        s_sum2[0] = rsqrtf(ts2 / (float)N + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_sum2[0];
+
+    for (int i = tid; i < n8; i += blockDim.x) {
+        float4 xv = X4[i];
+        const half2* xh = reinterpret_cast<const half2*>(&xv);
+        float4 wv = W4 ? __ldg(W4 + i) : make_float4(0, 0, 0, 0);
+        const half2* wh = reinterpret_cast<const half2*>(&wv);
+        float4 ov; half2* oh = reinterpret_cast<half2*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __half22float2(xh[j]);
+            float y0 = xf.x * inv_rms, y1 = xf.y * inv_rms;
+            if (W4) { float2 wf = __half22float2(wh[j]); y0 *= wf.x; y1 *= wf.y; }
+            oh[j] = __floats2half2_rn(y0, y1);
+        }
+        O4[i] = ov;
+    }
+}
+
+// ============================================================================
+// 8. Fused MOSS-Image SiTU activation (FP16 & FP32)
+// ============================================================================
+__device__ __forceinline__ float situ_scalar(float h, float g) {
+    float sig = 1.0f / (1.0f + __expf(-g));
+    return (4.0f * tanhf(g * 0.25f) * sig) * (25.0f * tanhf(h * 0.04f));
+}
+
+__global__ void fused_situ_fp16_vec8_kernel(const half* __restrict__ X, half* __restrict__ O, int M, int D) {
+    const int d8 = D >> 3;
+    const int two_d8 = d8 << 1;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)M * d8;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+
+    const float4* X4 = reinterpret_cast<const float4*>(X);
+    float4* O4 = reinterpret_cast<float4*>(O);
+    for (; idx < total; idx += stride) {
+        int m = (int)(idx / d8);
+        int c = (int)(idx - (int64_t)m * d8);
+        int64_t base = (int64_t)m * two_d8 + c;
+        float4 hv = X4[base], gv = X4[base + d8];
+        const half2* hh = reinterpret_cast<const half2*>(&hv);
+        const half2* gh = reinterpret_cast<const half2*>(&gv);
+        float4 ov; half2* oh = reinterpret_cast<half2*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 hf = __half22float2(hh[j]), gf = __half22float2(gh[j]);
+            oh[j] = __floats2half2_rn(situ_scalar(hf.x, gf.x), situ_scalar(hf.y, gf.y));
+        }
+        O4[idx] = ov;
+    }
+}
+
+__global__ void fused_situ_fp32_vec4_kernel(const float* __restrict__ X, float* __restrict__ O, int M, int D) {
+    const int d4 = D >> 2;
+    const int two_d4 = d4 << 1;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)M * d4;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+
+    const float4* X4 = reinterpret_cast<const float4*>(X);
+    float4* O4 = reinterpret_cast<float4*>(O);
+    for (; idx < total; idx += stride) {
+        int m = (int)(idx / d4);
+        int c = (int)(idx - (int64_t)m * d4);
+        int64_t base = (int64_t)m * two_d4 + c;
+        float4 hv = X4[base], gv = X4[base + d4];
+        O4[idx] = make_float4(
+            situ_scalar(hv.x, gv.x), situ_scalar(hv.y, gv.y),
+            situ_scalar(hv.z, gv.z), situ_scalar(hv.w, gv.w));
+    }
+}
+
+EXPORT int p100_dequant_int8_convrot_fht256(
+    const void* Q, const void* scale, void* Out,
+    int N, int K, int per_channel_scale, int out_is_fp16, void* stream_ptr)
+{
+    if ((K & 255) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int total_groups = N * (K >> 8);
+    int blocks = (total_groups + 3) >> 2;
+    if (blocks <= 0) return 0;
+    if (out_is_fp16) {
+        dequant_int8_convrot_fht256_kernel<true><<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const int8_t*>(Q), reinterpret_cast<const float*>(scale), Out, N, K, per_channel_scale);
+    } else {
+        dequant_int8_convrot_fht256_kernel<false><<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const int8_t*>(Q), reinterpret_cast<const float*>(scale), Out, N, K, per_channel_scale);
+    }
+    return (int)cudaGetLastError();
+}
+
+EXPORT int p100_rmsnorm_fp16(const void* X, const void* W, void* O, int M, int N, float eps, void* stream_ptr) {
+    if ((N & 7) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (N <= 512) {
+        int blocks = (M + 7) >> 3;
+        if (blocks <= 0) return 0;
+        rmsnorm_fp16_small_kernel<<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(X), reinterpret_cast<const half*>(W),
+            reinterpret_cast<half*>(O), M, N, eps);
+    } else {
+        int threads = (N >= 1024) ? 256 : 128;
+        rmsnorm_fp16_large_kernel<<<M, threads, 0, stream>>>(
+            reinterpret_cast<const half*>(X), reinterpret_cast<const half*>(W),
+            reinterpret_cast<half*>(O), M, N, eps);
+    }
+    return (int)cudaGetLastError();
+}
+
+EXPORT int p100_fused_situ(const void* X, void* O, int M, int D, int is_fp16, void* stream_ptr) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (is_fp16) {
+        if ((D & 7) != 0) return -1;
+        int64_t total = (int64_t)M * (D >> 3);
+        int blocks = (int)min((total + 255) / 256, (int64_t)4096);
+        if (blocks <= 0) return 0;
+        fused_situ_fp16_vec8_kernel<<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(X), reinterpret_cast<half*>(O), M, D);
+    } else {
+        if ((D & 3) != 0) return -1;
+        int64_t total = (int64_t)M * (D >> 2);
+        int blocks = (int)min((total + 255) / 256, (int64_t)4096);
+        if (blocks <= 0) return 0;
+        fused_situ_fp32_vec4_kernel<<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const float*>(X), reinterpret_cast<float*>(O), M, D);
+    }
     return (int)cudaGetLastError();
 }

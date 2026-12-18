@@ -105,6 +105,42 @@ def main():
     assert (ref.float() - out.float()).abs().max().item() < 0.01
     print(f"{'GroupNorm (2,640,76,52)':36s} | stock={ts:5.3f}ms | p100={tp:5.3f}ms ({ts/tp:.2f}x) | max_err={(ref.float()-out.float()).abs().max().item():.4f}")
 
+    # 4. v2 DiT kernels: RMSNorm, Fused SiTU, Radix-4 FHT-256 INT8-ConvRot dequantizer
+    print("\n=== 4. DiT Kernels (RMSNorm, Fused SiTU, Radix-4 FHT-256 INT8-ConvRot) ===")
+    rms = H._make_p100_rmsnorm()
+    if rms is not None and hasattr(F, "rms_norm"):
+        for label, M, N in [("RMSNorm q/k (110400x128)", 110400, 128), ("RMSNorm hidden (9200x3072)", 9200, 3072)]:
+            xr = torch.randn(M, N, device="cuda", dtype=torch.float16)
+            wr = torch.randn(N, device="cuda", dtype=torch.float16)
+            ts, ref = bench(lambda: F.rms_norm(xr, (N,), wr, 1e-6))
+            tp, out = bench(lambda: rms(xr, (N,), wr, 1e-6))
+            err = (ref.float() - out.float()).abs().max().item()
+            assert err < 0.02, f"RMSNorm error {err}"
+            print(f"{label:36s} | stock={ts:5.3f}ms | p100={tp:5.3f}ms ({ts/tp:.2f}x) | max_err={err:.4f}")
+
+    xs = torch.randn(4600, 16384, device="cuda", dtype=torch.float16)
+    os_out = torch.empty(4600, 8192, device="cuda", dtype=torch.float16)
+    def ref_situ():
+        h, g = xs.chunk(2, dim=-1)
+        return (4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)) * (25.0 * torch.tanh(h / 25.0))
+    ts, ref = bench(ref_situ, warmup=2, iters=6)
+    tp, _ = bench(lambda: H._KERNELS.p100_fused_situ(xs.data_ptr(), os_out.data_ptr(), 4600, 8192, 1, stream))
+    err = (ref.float() - os_out.float()).abs().max().item()
+    assert torch.isfinite(os_out).all() and err < 0.05
+    print(f"{'MOSS SiTU FP16 (4600x16384->8192)':36s} | stock={ts:5.2f}ms | p100={tp:5.2f}ms ({ts/tp:.2f}x) | max_err={err:.4f}")
+
+    # Verify Radix-4 Regular Hadamard FHT-256 against exact H4^kron4 / 16
+    h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], device="cuda", dtype=torch.float32)
+    h256 = torch.kron(torch.kron(torch.kron(h4, h4), h4), h4) / 16.0
+    q8 = torch.randint(-127, 127, (3072, 3072), device="cuda", dtype=torch.int8)
+    sc = torch.tensor([0.0137], device="cuda", dtype=torch.float32)
+    ts, ref_dq = bench(lambda: (q8.float() * sc).reshape(3072, 12, 256).matmul(h256.T).reshape(3072, 3072).half(), warmup=2, iters=6)
+    out_dq = torch.empty((3072, 3072), device="cuda", dtype=torch.float16)
+    tp, _ = bench(lambda: H._KERNELS.p100_dequant_int8_convrot_fht256(q8.data_ptr(), sc.data_ptr(), out_dq.data_ptr(), 3072, 3072, 0, 1, stream))
+    err = (ref_dq.float() - out_dq.float()).abs().max().item()
+    assert torch.isfinite(out_dq).all() and err < 0.01
+    print(f"{'FHT-256 INT8-ConvRot (3072x3072)':36s} | stock={ts:5.2f}ms | p100={tp:5.2f}ms ({ts/tp:.2f}x) | max_err={err:.5f}")
+
     print("\nALL CHECKS PASSED.")
 
 

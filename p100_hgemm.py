@@ -58,6 +58,7 @@ _ORIG_LINEAR = F.linear
 _ORIG_SDPA = F.scaled_dot_product_attention
 _ORIG_LAYERNORM = F.layer_norm
 _ORIG_GROUPNORM = F.group_norm
+_ORIG_RMSNORM = getattr(F, "rms_norm", None)
 
 _CUBLAS = None
 _KERNELS = None
@@ -77,10 +78,6 @@ _AVAILABLE = False
 
 CUBLAS_OP_N = 0
 CUBLAS_OP_T = 1
-
-DEFAULT_ATTN_MIN_SEQ = 2048
-DEFAULT_ATTN_MIN_HEAD_DIM = 96
-DEFAULT_ATTN_BUDGET_MB = 512
 
 
 def _init_kernels():
@@ -128,12 +125,35 @@ def _init_kernels():
                 ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
             ]
             lib.p100_groupnorm_silu_fp16.restype = ctypes.c_int
+            if hasattr(lib, "p100_dequant_int8_convrot_fht256"):
+                lib.p100_dequant_int8_convrot_fht256.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                ]
+                lib.p100_dequant_int8_convrot_fht256.restype = ctypes.c_int
+            if hasattr(lib, "p100_rmsnorm_fp16"):
+                lib.p100_rmsnorm_fp16.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p,
+                ]
+                lib.p100_rmsnorm_fp16.restype = ctypes.c_int
+            if hasattr(lib, "p100_fused_situ"):
+                lib.p100_fused_situ.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                ]
+                lib.p100_fused_situ.restype = ctypes.c_int
             _KERNELS = lib
             logger.info("[P100-HGEMM] Loaded native sm_60 CUDA kernels (%s).", lib_path)
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning("[P100-HGEMM] Failed to load %s: %s", os.path.basename(lib_path), e)
             return False
+
+DEFAULT_ATTN_MIN_SEQ = 2048
+DEFAULT_ATTN_MIN_HEAD_DIM = 96
+DEFAULT_ATTN_BUDGET_MB = 512
+
 
 def _init_cublas():
     global _CUBLAS, _INIT_DONE, _AVAILABLE
@@ -610,16 +630,139 @@ def _wrap_geglu_fused(hgemm_fn):
     comfy_attn.GEGLU.forward = fused_geglu_forward
 
 
+def _make_p100_rmsnorm():
+    if _ORIG_RMSNORM is None or _KERNELS is None or not hasattr(_KERNELS, "p100_rmsnorm_fp16"):
+        return None
+
+    def p100_rmsnorm(input, normalized_shape, weight=None, eps=None):
+        if (
+            input.is_cuda
+            and input.dtype is torch.float16
+            and input.is_contiguous()
+            and len(normalized_shape) == 1
+            and not (torch.is_grad_enabled() and input.requires_grad)
+        ):
+            dev_idx = input.device.index
+            N = int(normalized_shape[0])
+            if (
+                dev_idx in _SM60_DEVICES
+                and N >= 64
+                and (N & 7) == 0
+                and input.shape[-1] == N
+                and (input.data_ptr() & 15) == 0
+                and (weight is None or (weight.is_cuda and weight.dtype is torch.float16 and weight.is_contiguous() and (weight.data_ptr() & 15) == 0))
+            ):
+                M = input.numel() // N
+                if M > 0:
+                    eps_val = float(eps) if eps is not None else float(torch.finfo(torch.float16).eps)
+                    out = torch.empty_like(input)
+                    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+                    rc = _KERNELS.p100_rmsnorm_fp16(
+                        input.data_ptr(),
+                        weight.data_ptr() if weight is not None else 0,
+                        out.data_ptr(),
+                        M, N, eps_val, stream,
+                    )
+                    if rc == 0:
+                        return out
+        return _ORIG_RMSNORM(input, normalized_shape, weight, eps)
+
+    return p100_rmsnorm
+
+
+def _wrap_int8_convrot_fht256():
+    if _KERNELS is None or not hasattr(_KERNELS, "p100_dequant_int8_convrot_fht256"):
+        return
+    try:
+        from comfy_kitchen.tensor import TensorWiseINT8Layout
+
+        orig_dequant = TensorWiseINT8Layout.dequantize.__func__
+
+        @classmethod
+        def fast_dequantize(cls, qdata, params):
+            if (
+                getattr(params, "convrot", False)
+                and getattr(params, "convrot_groupsize", 256) == 256
+                and qdata.is_cuda
+                and qdata.dtype is torch.int8
+                and qdata.ndim == 2
+                and qdata.device.index in _SM60_DEVICES
+                and params.orig_dtype in (torch.float16, torch.float32)
+            ):
+                q_rm = qdata.T.contiguous() if getattr(params, "transposed", False) else (qdata if qdata.is_contiguous() else qdata.contiguous())
+                N, K = q_rm.shape
+                if (K & 255) == 0 and (q_rm.data_ptr() & 3) == 0:
+                    sc = params.scale
+                    if not sc.is_cuda or sc.dtype is not torch.float32 or not sc.is_contiguous():
+                        sc = sc.to(device=q_rm.device, dtype=torch.float32).contiguous()
+                    sc_flat = sc.reshape(-1)
+                    if sc_flat.numel() in (1, N):
+                        out_is_fp16 = 1 if params.orig_dtype is torch.float16 else 0
+                        out = torch.empty((N, K), device=q_rm.device, dtype=params.orig_dtype)
+                        stream = torch.cuda.current_stream(q_rm.device.index).cuda_stream
+                        rc = _KERNELS.p100_dequant_int8_convrot_fht256(
+                            q_rm.data_ptr(), sc_flat.data_ptr(), out.data_ptr(),
+                            N, K, 1 if sc_flat.numel() == N else 0, out_is_fp16, stream,
+                        )
+                        if rc == 0:
+                            return out
+            return orig_dequant(cls, qdata, params)
+
+        TensorWiseINT8Layout.dequantize = fast_dequantize
+        logger.info("[P100-HGEMM] Enabled native sm_60 Radix-4 FHT-256 INT8-ConvRot dequantizer.")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[P100-HGEMM] Failed to install FHT-256 INT8-ConvRot patch: %s", e)
+
+
+def _wrap_moss_situ():
+    if _KERNELS is None or not hasattr(_KERNELS, "p100_fused_situ"):
+        return
+    try:
+        import comfy.ops
+
+        orig_situ_eager = comfy.ops.INPUT_ACT_EAGER.get("situ")
+        if orig_situ_eager is None:
+            return
+
+        def fast_situ_eager(x):
+            if (
+                x.is_cuda
+                and x.dtype in (torch.float16, torch.float32)
+                and x.is_contiguous()
+                and x.device.index in _SM60_DEVICES
+                and (x.data_ptr() & 15) == 0
+                and not (torch.is_grad_enabled() and x.requires_grad)
+            ):
+                two_d = x.shape[-1]
+                d = two_d >> 1
+                is16 = 1 if x.dtype is torch.float16 else 0
+                align_ok = ((d & 7) == 0) if is16 else ((d & 3) == 0)
+                if (two_d & 1) == 0 and align_ok:
+                    M = x.numel() // two_d
+                    out = torch.empty((*x.shape[:-1], d), device=x.device, dtype=x.dtype)
+                    stream = torch.cuda.current_stream(x.device.index).cuda_stream
+                    if _KERNELS.p100_fused_situ(x.data_ptr(), out.data_ptr(), M, d, is16, stream) == 0:
+                        return out
+            return orig_situ_eager(x)
+
+        comfy.ops.INPUT_ACT_EAGER["situ"] = fast_situ_eager
+        logger.info("[P100-HGEMM] Enabled native sm_60 fused MOSS SiTU activation.")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[P100-HGEMM] Failed to install fused SiTU patch: %s", e)
+
+
 class _HgemmContext:
-    def __init__(self, linear_fn, sdpa_fn=None, ln_fn=None, gn_fn=None):
+    def __init__(self, linear_fn, sdpa_fn=None, ln_fn=None, gn_fn=None, rms_fn=None):
         self._linear_fn = linear_fn
         self._sdpa_fn = sdpa_fn
         self._ln_fn = ln_fn
         self._gn_fn = gn_fn
+        self._rms_fn = rms_fn
         self._prev_linear = None
         self._prev_sdpa = None
         self._prev_ln = None
         self._prev_gn = None
+        self._prev_rms = None
 
     def __enter__(self):
         self._prev_linear = F.linear
@@ -633,6 +776,9 @@ class _HgemmContext:
         if self._gn_fn is not None:
             self._prev_gn = F.group_norm
             F.group_norm = self._gn_fn
+        if self._rms_fn is not None and _ORIG_RMSNORM is not None:
+            self._prev_rms = F.rms_norm
+            F.rms_norm = self._rms_fn
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -643,7 +789,10 @@ class _HgemmContext:
             F.layer_norm = self._prev_ln
         if self._gn_fn is not None and self._prev_gn is not None:
             F.group_norm = self._prev_gn
+        if self._rms_fn is not None and self._prev_rms is not None:
+            F.rms_norm = self._prev_rms
         return False
+
 
 class P100FP16HGEMMPatch:
     @classmethod
@@ -680,10 +829,11 @@ class P100FP16HGEMMPatch:
             if enable_attn else None
         ln_fn = _make_p100_layernorm() if _KERNELS is not None else None
         gn_fn = _make_p100_groupnorm() if _KERNELS is not None else None
+        rms_fn = _make_p100_rmsnorm() if _KERNELS is not None else None
         prev_wrapper = m.model_options.get("model_function_wrapper", None)
 
         def wrapper(apply_model, args):
-            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn):
+            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn, rms_fn):
                 if prev_wrapper is not None:
                     return prev_wrapper(apply_model, args)
                 return apply_model(args["input"], args["timestep"], **args["c"])
@@ -713,6 +863,57 @@ def _wrap_vae_no_autotune():
             setattr(comfy.sd.VAE, name, _make_wrapper(fn))
 
 
+def _patch_sm60_int8_compat():
+    """Pascal sm_60 lacks INT8 Tensor Cores (cublasLtMatmul requires sm_75+).
+
+    ComfyUI's supports_int8_compute() returns True for all CUDA GPUs, which causes
+    int8_convrot / w4a8 models (Qwen-Image-2.1, MOSS-Image, Qwen3-VL, Qwen3.5) to
+    call torch._int_mm and crash with CUBLAS_STATUS_NOT_SUPPORTED. Returning False
+    on sm_60 keeps INT8/W4A8 weights compressed in VRAM and dequantizes on-the-fly.
+    """
+    if not _SM60_DEVICES:
+        return
+    try:
+        import comfy.model_management as mm
+
+        orig_supports_int8 = mm.supports_int8_compute
+
+        def patched_supports_int8(device=None):
+            if device is None:
+                try:
+                    device = mm.get_torch_device()
+                except Exception:  # noqa: BLE001
+                    device = None
+            if isinstance(device, torch.device) and device.type == "cuda":
+                idx = device.index if device.index is not None else torch.cuda.current_device()
+                if idx in _SM60_DEVICES:
+                    return False
+            return orig_supports_int8(device)
+
+        mm.supports_int8_compute = patched_supports_int8
+        # On sm_60 (no BF16), MOSSImage and QwenImage21 verified 0 NaN/Inf in native FP16
+        # (peaks 3,230 and 13,808 vs 65,504 FP16 max). Enabling FP16 unlocks cublasHgemm +
+        # native sm_60 D=128 FlashAttention + FHT-256 + RMSNorm (~2x speedup, half activation VRAM).
+        import comfy.supported_models as sm
+        fp16_dit = os.environ.get("P100_FP16_DIT", "1").strip().lower() not in ("0", "false", "no")
+        enabled_fp16_models = []
+        if fp16_dit:
+            for cls_name in ("MOSSImage", "QwenImage21"):
+                cls = getattr(sm, cls_name, None)
+                if cls is not None and torch.float16 not in cls.supported_inference_dtypes:
+                    cls.supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+                    enabled_fp16_models.append(cls_name)
+        if hasattr(sm, "QwenImage21") and sm.QwenImage21.memory_usage_factor < 14.0:
+            sm.QwenImage21.memory_usage_factor = 14.0
+        logger.info(
+            "[P100-HGEMM] sm_60 INT8 compat enabled (emulated dequantize; fp16_dit=%s; QwenImage21 mem_factor=14.0).",
+            enabled_fp16_models,
+        )
+    except ModuleNotFoundError:
+        return
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[P100-HGEMM] Failed to patch supports_int8_compute: %s", e)
+
 def _maybe_enable_global():
     if os.environ.get("P100_HGEMM_GLOBAL", "0").strip() not in ("1", "true", "True", "yes"):
         return
@@ -738,11 +939,12 @@ def _maybe_enable_global():
         ) if attn_on else None
         ln_fn = _make_p100_layernorm() if _KERNELS is not None else None
         gn_fn = _make_p100_groupnorm() if _KERNELS is not None else None
+        rms_fn = _make_p100_rmsnorm() if _KERNELS is not None else None
 
         orig_apply = comfy.model_base.BaseModel.apply_model
 
         def wrapped_apply_model(self, *args, **kwargs):
-            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn):
+            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn, rms_fn):
                 return orig_apply(self, *args, **kwargs)
 
         comfy.model_base.BaseModel.apply_model = wrapped_apply_model
@@ -750,27 +952,30 @@ def _maybe_enable_global():
         orig_get_control = comfy.controlnet.ControlNet.get_control
 
         def wrapped_get_control(self, *args, **kwargs):
-            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn):
+            with _HgemmContext(hgemm_fn, sdpa_fn, ln_fn, gn_fn, rms_fn):
                 return orig_get_control(self, *args, **kwargs)
 
         comfy.controlnet.ControlNet.get_control = wrapped_get_control
 
         if _KERNELS is not None:
             _wrap_geglu_fused(hgemm_fn)
+            _wrap_int8_convrot_fht256()
+            _wrap_moss_situ()
 
         if vae_no_autotune:
             _wrap_vae_no_autotune()
 
         logger.info(
             "[P100-HGEMM] Global BaseModel.apply_model + ControlNet.get_control patch enabled "
-            "(min_m=%d, max_k=%d, attn=%s, native_cuda=%s, vae_no_autotune=%s).",
-            min_m, max_k, bool(sdpa_fn), _KERNELS is not None, vae_no_autotune,
+            "(min_m=%d, max_k=%d, attn=%s, native_cuda=%s, rmsnorm=%s, vae_no_autotune=%s).",
+            min_m, max_k, bool(sdpa_fn), _KERNELS is not None, rms_fn is not None, vae_no_autotune,
         )
     except Exception as e:  # noqa: BLE001
         logger.warning("[P100-HGEMM] Failed to install global patch: %s", e)
 
 
 _init_cublas()
+_patch_sm60_int8_compat()
 _init_kernels()
 _maybe_enable_global()
 

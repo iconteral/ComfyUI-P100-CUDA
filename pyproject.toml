@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-p100-cuda"
-description = "Native Pascal (sm_60 / Tesla P100) CUDA kernels and HFMA2 fast paths for ComfyUI: fused __hfma2 FlashAttention (D=64/128), cublasHgemm Linear for UNet + ControlNet, vectorized BiasAdd/GEGLU/LayerNorm/GroupNorm, and VAE autotune stall fix."
-version = "1.0.0"
+description = "Native Pascal (sm_60 / Tesla P100) CUDA kernels and HFMA2 fast paths for ComfyUI: fused __hfma2 FlashAttention (D=64/128), cublasHgemm UNet+ControlNet, Radix-4 FHT-256 INT8-ConvRot dequantizer, RMSNorm/LayerNorm/GroupNorm/GEGLU/SiTU, safe FP16 MOSS & Qwen-Image-2.1, and VAE autotune fix."
+version = "2.0.0"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
